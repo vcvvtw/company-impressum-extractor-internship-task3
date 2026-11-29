@@ -73,6 +73,16 @@ class TestImpressum(unittest.TestCase):
         self.assertNotIn("Home", text)
         self.assertNotIn("AGB", text)
 
+    def test_extract_visible_text_decodes_cfemail(self):
+        html = """
+        <html><body>
+          <p>E-Mail: <a href="/cdn-cgi/l/email-protection" data-cfemail="6900070f0629071c1d1b0004041c07470d0c">[email&#160;protected]</a></p>
+        </body></html>
+        """
+        text = impressum.extract_visible_text(html)
+        self.assertIn("info@nutrimmun.de", text)
+        self.assertNotIn("[email", text)
+
     def test_optimize_impressum_text_under_threshold_unchanged(self):
         short_text = "Impressum\nACME GmbH\nBerlin"
         out, stats = impressum.optimize_impressum_text(short_text, max_chars=8000)

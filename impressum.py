@@ -203,11 +203,31 @@ def find_impressum_url(html: str, base_url: str) -> Optional[str]:
     return None
 
 
+def _decode_cf_email(encoded: str) -> Optional[str]:
+    """Decode Cloudflare data-cfemail hex attribute into plain email text."""
+    hex_str = (encoded or "").strip()
+    if len(hex_str) < 4 or len(hex_str) % 2 != 0:
+        return None
+    try:
+        raw = bytes.fromhex(hex_str)
+    except ValueError:
+        return None
+    key = raw[0]
+    decoded = bytes(b ^ key for b in raw[1:]).decode("utf-8", errors="ignore").strip()
+    return decoded if "@" in decoded else None
+
+
 def extract_visible_text(html: str) -> str:
     """Remove non-content tags and extract clean line-delimited text."""
     soup = BeautifulSoup(html, "lxml")
     for tag in soup(["head", "script", "style", "noscript", "svg", "nav", "header", "footer", "form"]):
         tag.decompose()
+
+    for cf_tag in soup.find_all(attrs={"data-cfemail": True}):
+        decoded = _decode_cf_email(str(cf_tag.get("data-cfemail", "")))
+        if decoded:
+            cf_tag.clear()
+            cf_tag.append(decoded)
 
     raw_text = soup.get_text(separator="\n")
     lines = []
