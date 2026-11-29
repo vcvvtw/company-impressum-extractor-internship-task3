@@ -1,18 +1,47 @@
 import json
+import logging
 import os
 import re
 import time
 from enum import IntEnum
 from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
+
+log = logging.getLogger(__name__)
 
 MAX_TEXT_CHARS = 8000
 HEAD_MARGIN = 100
 TAIL_MARGIN = 400
 DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions"
+
+COMPANIES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS companies (
+    id SERIAL PRIMARY KEY,
+    company_name TEXT NOT NULL UNIQUE,
+    language TEXT,
+    country TEXT,
+    postcode TEXT,
+    city TEXT,
+    street TEXT,
+    house_no TEXT,
+    web TEXT,
+    status INTEGER,
+    impressum_url TEXT,
+    legal_name TEXT,
+    postal_address TEXT,
+    handelsregister TEXT,
+    vat_number TEXT,
+    phone TEXT,
+    email TEXT,
+    responsible_person TEXT,
+    raw_json JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"""
 
 DEFAULT_HEADERS = {
     "User-Agent": (
@@ -59,17 +88,22 @@ Rules:
 """
 
 _HEAD_ANCHOR_RE = re.compile(
-    r"\b(?:impressum|imprint|angaben\s+gem[äa]ß\s+§\s*5\s*(?:tmg|ddg)|anbieter|diensteanbieter)\b",
+    r"\b(?:impressum|imprint|angaben\s+gem[äa]ß\s+§\s*5(?:\s*(?:tmg|ddg))?|"
+    r"anbieter|diensteanbieter|rechtliche\s+hinweise|pflichtangaben)\b",
     re.IGNORECASE,
 )
 
 _TAIL_PATTERNS = [
-    re.compile(r"(?:\+49|0049)[\s\-\./()]*\d[\d\s\-\./()]{4,}", re.IGNORECASE),
+    re.compile(r"(?<!\d)(?:\+49|0049)[\s\-\./()]*\d[\d\s\-\./()]{4,}", re.IGNORECASE),
     re.compile(r"\bDE\s?\d{9}\b", re.IGNORECASE),
     re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}"),
     re.compile(r"\b(?:HRB|HRA)\s?\d+\b|\b(?:Registergericht|Amtsgericht)\b", re.IGNORECASE),
     re.compile(
-        r"\b(?:Verantwortlich|Vertreten\s+durch|Gesch[äa]ftsf[üu]hrer|Inhaltlich\s+verantwortlich)\b",
+        r"(?:^|\n)\s*verantwortlich(?:e[rn]?)?\b|"
+        r"\b(?:inhaltlich\s+verantwortlich(?:e[rn]?)?|redaktionell\s+verantwortlich(?:e[rn]?)?|"
+        r"verantwortlich\s+(?:f[üu]r\s+den\s+inhalt|gem[äa]ß|nach|i\.?\s*s\.?\s*d\.?)|"
+        r"verantwortlich(?:e[rn]?)?\s*:|v\.?\s*i\.?\s*s\.?\s*d\.?\s*p\.?|"
+        r"vertreten\s+durch|gesch[äa]ftsf[üu]hrer(?:in)?|vorstand|gesellschafter|inhaber(?:in)?)\b",
         re.IGNORECASE,
     ),
 ]
@@ -77,11 +111,12 @@ _TAIL_PATTERNS = [
 _BOILERPLATE_LINE_RE = re.compile(
     r"^(?:"
     r"cookie[\-\s]?(?:einstellungen|hinweis|richtlinie|policy|consent|banner)?|"
-    r"alle\s+(?:cookies\s+)?akzeptieren|nur\s+notwendige(?:\s+cookies)?|"
+    r"alle\s+(?:cookies\s+)?akzeptieren|nur\s+(?:technisch\s+)?notwendige(?:\s+cookies)?|"
     r"datenschutz(?:erkl[äa]rung|hinweise)?|privacy\s+policy|"
     r"agb|allgemeine\s+gesch[äa]ftsbedingungen|widerrufsbelehrung|"
-    r"men[üu]|navigation|zur[üu]ck\s+nach\s+oben|skip\s+to\s+content|"
-    r"©\s*\d{4}.*|copyright\s+\d{4}.*|alle\s+rechte\s+vorbehalten|"
+    r"men[üu](?:\s+schlie[ßs]en)?|navigation|zur[üu]ck\s+nach\s+oben|skip\s+to\s+content|"
+    r"zum\s+hauptinhalt\s+springen|zur\s+suche\s+springen|zur\s+hauptnavigation\s+springen|"
+    r"©\s*\d{4}.*|©\s*.*alle\s+rechte\s+vorbehalten|copyright\s+\d{4}.*|alle\s+rechte\s+vorbehalten|"
     r"deutsch|english|fran[çc]ais|italiano|espa[ñn]ol"
     r")$",
     re.IGNORECASE,
@@ -134,31 +169,35 @@ def normalize_url(web: Optional[str]) -> Optional[str]:
     cleaned = web.strip()
     if not cleaned:
         return None
-    parsed = urlparse(cleaned)
-    if not parsed.scheme:
-        return f"https://{cleaned.lstrip('/')}"
-    return cleaned
+    if cleaned.startswith("//"):
+        return f"https:{cleaned}"
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://", cleaned):
+        return cleaned
+    return f"https://{cleaned.lstrip('/')}"
 
 
 def find_impressum_url(html: str, base_url: str) -> Optional[str]:
     """Locate the Impressum/Imprint link by visible text first, then by href."""
     soup = BeautifulSoup(html, "lxml")
-    anchors = soup.find_all("a", href=True)
-
-    for a in anchors:
+    candidates = []
+    for a in soup.find_all("a", href=True):
         href = (a.get("href") or "").strip()
         if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
             continue
         visible = " ".join(a.get_text(" ", strip=True).split()).lower()
+        candidates.append((href, visible))
+
+    for href, visible in candidates:
         if visible in ("impressum", "imprint"):
             return urljoin(base_url, href)
 
-    for a in anchors:
-        href = (a.get("href") or "").strip()
-        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
-            continue
+    for href, _visible in candidates:
         href_lower = href.lower()
         if "impressum" in href_lower or "imprint" in href_lower:
+            return urljoin(base_url, href)
+
+    for href, visible in candidates:
+        if re.search(r"\b(?:impressum|imprint)\b", visible):
             return urljoin(base_url, href)
 
     return None
@@ -183,30 +222,83 @@ def _strip_boilerplate_lines(text: str) -> str:
     kept = []
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped:
-            continue
-        if _BOILERPLATE_LINE_RE.match(stripped):
+        if not stripped or _BOILERPLATE_LINE_RE.match(stripped):
             continue
         kept.append(stripped)
     return "\n".join(kept)
 
 
-def _find_first_tail_start(text: str) -> Optional[int]:
-    first_start = None
-    for pattern in _TAIL_PATTERNS:
-        m = pattern.search(text)
-        if m and (first_start is None or m.start() < first_start):
-            first_start = m.start()
-    return first_start
-
-
-def _find_last_tail_end(text: str) -> Optional[int]:
-    last_end = None
-    for pattern in _TAIL_PATTERNS:
+def _collect_tail_hits(text: str) -> list:
+    """Return sorted list of (pattern_idx, start, end) for all tail signal matches."""
+    hits = []
+    for idx, pattern in enumerate(_TAIL_PATTERNS):
         for m in pattern.finditer(text):
-            if last_end is None or m.end() > last_end:
-                last_end = m.end()
-    return last_end
+            hits.append((idx, m.start(), m.end()))
+    hits.sort(key=lambda item: (item[1], item[2]))
+    return hits
+
+
+def _select_head_match(cleaned: str, tail_hits: list):
+    """Pick the head anchor immediately preceding the densest cluster of legal signals."""
+    head_matches = list(_HEAD_ANCHOR_RE.finditer(cleaned))
+    if not head_matches:
+        return None
+    if not tail_hits:
+        return head_matches[0]
+
+    best_score = -1
+    best_match = head_matches[0]
+    for m in head_matches:
+        window_end = m.start() + 2000
+        seen_patterns = {
+            pat_idx
+            for pat_idx, start, _end in tail_hits
+            if m.start() <= start <= window_end
+        }
+        score = len(seen_patterns)
+        if score > best_score or (score == best_score and score > 0):
+            best_score = score
+            best_match = m
+
+    if best_score == 0:
+        first_signal = tail_hits[0][1]
+        before_signal = [m for m in head_matches if m.start() <= first_signal]
+        return before_signal[-1] if before_signal else head_matches[0]
+    return best_match
+
+
+def _find_cluster_tail_end(
+    tail_hits: list, start_pos: int, has_head: bool, max_gap: int = 2500
+) -> Optional[int]:
+    """Find the end of the richest contiguous legal block, avoiding distant footers."""
+    relevant = [hit for hit in tail_hits if hit[2] >= start_pos]
+    if not relevant:
+        return tail_hits[-1][2] if tail_hits else None
+
+    if has_head:
+        cluster_end = relevant[0][2]
+        for _pat_idx, start, end in relevant[1:]:
+            if start - cluster_end > max_gap:
+                break
+            if end > cluster_end:
+                cluster_end = end
+        return cluster_end
+
+    # When no heading was found, pick the cluster with the widest variety of legal signals.
+    clusters = []
+    cur_pats = {relevant[0][0]}
+    cur_end = relevant[0][2]
+    for pat_idx, start, end in relevant[1:]:
+        if start - cur_end > max_gap:
+            clusters.append((len(cur_pats), cur_end))
+            cur_pats = {pat_idx}
+            cur_end = end
+        else:
+            cur_pats.add(pat_idx)
+            if end > cur_end:
+                cur_end = end
+    clusters.append((len(cur_pats), cur_end))
+    return max(clusters, key=lambda c: c[0])[1]
 
 
 def _has_strong_signal(text: str) -> bool:
@@ -233,6 +325,26 @@ def _keep_keyword_windows(text: str, max_chars: int, context_lines: int = 2) -> 
     return f"{selected[:half]}\n...\n{selected[-half:]}"
 
 
+def _snap_slice_bounds(text: str, raw_start: int, raw_end: int, min_end: int = 0) -> Tuple[int, int]:
+    """Align slice boundaries to nearby line breaks so words are not split."""
+    if raw_start > 0:
+        prev_nl = text.rfind("\n", 0, raw_start)
+        start = prev_nl + 1 if prev_nl != -1 and raw_start - prev_nl <= 120 else raw_start
+    else:
+        start = 0
+
+    if raw_end < len(text):
+        next_nl = text.find("\n", raw_end)
+        if next_nl != -1 and next_nl - raw_end <= 120:
+            end = next_nl
+        else:
+            prev_nl = text.rfind("\n", 0, raw_end)
+            end = prev_nl if prev_nl > min_end else raw_end
+    else:
+        end = len(text)
+    return start, end
+
+
 def optimize_impressum_text(text: str, max_chars: int = MAX_TEXT_CHARS) -> Tuple[str, Dict[str, int]]:
     """
     Reduce Impressum page text to the legally relevant block when it exceeds max_chars.
@@ -248,30 +360,23 @@ def optimize_impressum_text(text: str, max_chars: int = MAX_TEXT_CHARS) -> Tuple
         }
 
     cleaned = _strip_boilerplate_lines(text)
-    if len(cleaned) <= max_chars:
-        return cleaned, {
-            "chars_before": chars_before,
-            "chars_after": len(cleaned),
-            "tokens_before": estimate_tokens(text),
-            "tokens_after": estimate_tokens(cleaned),
-        }
-
     had_head = _HEAD_ANCHOR_RE.search(cleaned) is not None
-    had_signal = _has_strong_signal(cleaned)
+    tail_hits = _collect_tail_hits(cleaned)
+    had_signal = bool(tail_hits)
 
-    first_signal = _find_first_tail_start(cleaned)
-    head_matches = list(_HEAD_ANCHOR_RE.finditer(cleaned))
-    head_match = None
-    if head_matches:
-        if first_signal is not None:
-            before_signal = [m for m in head_matches if m.start() <= first_signal]
-            head_match = before_signal[-1] if before_signal else head_matches[0]
-        else:
-            head_match = head_matches[0]
-    head_start = max(0, head_match.start() - HEAD_MARGIN) if head_match else 0
+    head_match = _select_head_match(cleaned, tail_hits)
+    raw_head_start = max(0, head_match.start() - HEAD_MARGIN) if head_match else 0
 
-    last_tail_end = _find_last_tail_end(cleaned)
-    tail_end = min(len(cleaned), last_tail_end + TAIL_MARGIN) if last_tail_end is not None else len(cleaned)
+    anchor_pos = head_match.start() if head_match else 0
+    last_tail_end = _find_cluster_tail_end(tail_hits, start_pos=anchor_pos, has_head=head_match is not None)
+    raw_tail_end = min(len(cleaned), last_tail_end + TAIL_MARGIN) if last_tail_end is not None else len(cleaned)
+
+    head_start, tail_end = _snap_slice_bounds(
+        cleaned,
+        raw_head_start,
+        raw_tail_end,
+        min_end=last_tail_end or 0,
+    )
 
     if tail_end <= head_start:
         sandwich = cleaned
@@ -300,6 +405,14 @@ def optimize_impressum_text(text: str, max_chars: int = MAX_TEXT_CHARS) -> Tuple
     }
 
 
+def _strip_markdown_fences(content: str) -> str:
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*\n?", "", stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\n?```\s*$", "", stripped)
+    return stripped.strip()
+
+
 def extract_impressum_with_deepseek(
     optimized_text: str,
     api_key: Optional[str] = None,
@@ -307,7 +420,7 @@ def extract_impressum_with_deepseek(
     max_retries: int = 3,
     timeout: int = 60,
 ) -> Dict[str, Any]:
-    """Call DeepSeek chat/completions in JSON mode with retries on empty/invalid JSON."""
+    """Call DeepSeek chat/completions in JSON mode with retries on blank/invalid JSON or transient HTTP errors."""
     key = api_key or os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if not key:
         raise DeepSeekAPIError("DEEPSEEK_API_KEY is not set")
@@ -338,6 +451,13 @@ def extract_impressum_with_deepseek(
         except requests.RequestException as exc:
             raise DeepSeekAPIError(f"DeepSeek request failed: {exc}") from exc
 
+        if resp.status_code in (429, 500, 502, 503, 504):
+            last_err = f"DeepSeek HTTP {resp.status_code}: {resp.text[:300]}"
+            if attempt + 1 < max_retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise DeepSeekAPIError(last_err)
+
         if resp.status_code >= 400:
             raise DeepSeekAPIError(f"DeepSeek HTTP {resp.status_code}: {resp.text[:300]}")
 
@@ -356,10 +476,12 @@ def extract_impressum_with_deepseek(
             if attempt + 1 < max_retries:
                 time.sleep(1.5 * (attempt + 1))
                 continue
+            log.warning("%s after %d attempt(s)", last_err, max_retries)
             return {}
 
+        cleaned_content = _strip_markdown_fences(content)
         try:
-            parsed = json.loads(content)
+            parsed = json.loads(cleaned_content)
             if isinstance(parsed, dict):
                 return parsed
             last_err = "DeepSeek returned non-object JSON"
@@ -369,11 +491,17 @@ def extract_impressum_with_deepseek(
         if attempt + 1 < max_retries:
             time.sleep(1.5 * (attempt + 1))
 
-    raise DeepSeekAPIError(last_err or "Failed to parse DeepSeek JSON response")
+    log.warning("DeepSeek JSON parsing failed after %d attempt(s): %s", max_retries, last_err)
+    return {}
 
 
 def _clean_field(val: Any) -> Optional[str]:
     if val is None:
+        return None
+    if isinstance(val, list):
+        items = [str(item).strip() for item in val if item is not None and str(item).strip()]
+        return ", ".join(items) if items else None
+    if isinstance(val, dict):
         return None
     s = str(val).strip()
     return s if s else None

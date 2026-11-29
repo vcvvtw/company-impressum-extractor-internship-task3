@@ -16,6 +16,8 @@ class TestImpressum(unittest.TestCase):
         self.assertIsNone(impressum.normalize_url(None))
         self.assertIsNone(impressum.normalize_url("   "))
         self.assertEqual(impressum.normalize_url("nutrimmun.de"), "https://nutrimmun.de")
+        self.assertEqual(impressum.normalize_url("example.de:8080/test"), "https://example.de:8080/test")
+        self.assertEqual(impressum.normalize_url("//www.example.de"), "https://www.example.de")
         self.assertEqual(impressum.normalize_url("https://example.de/"), "https://example.de/")
         self.assertEqual(impressum.normalize_url("http://example.de"), "http://example.de")
 
@@ -41,6 +43,13 @@ class TestImpressum(unittest.TestCase):
         self.assertEqual(
             impressum.find_impressum_url(html, "https://example.de/sub/index.html"),
             "https://example.de/impressum.html",
+        )
+
+    def test_find_impressum_url_partial_visible_fallback(self):
+        html = "<html><body><a href='/rechtliches'>Impressum & Datenschutz</a></body></html>"
+        self.assertEqual(
+            impressum.find_impressum_url(html, "https://example.de"),
+            "https://example.de/rechtliches",
         )
 
     def test_find_impressum_url_missing(self):
@@ -143,6 +152,66 @@ class TestImpressum(unittest.TestCase):
         out = impressum.extract_impressum_with_deepseek("Impressum ACME GmbH", api_key="test-key")
         self.assertEqual(out["company_name"], "ACME GmbH")
         self.assertEqual(mock_post.call_count, 2)
+
+    @patch("impressum.time.sleep")
+    @patch("impressum.requests.post")
+    def test_deepseek_unparseable_after_retries_returns_empty_dict(self, mock_post, _mock_sleep):
+        bad_resp = MagicMock(status_code=200)
+        bad_resp.json.return_value = {"choices": [{"message": {"content": "{not valid json"}}]}
+        mock_post.return_value = bad_resp
+
+        out = impressum.extract_impressum_with_deepseek("Impressum ACME GmbH", api_key="test-key", max_retries=2)
+        self.assertEqual(out, {})
+        self.assertEqual(mock_post.call_count, 2)
+
+    @patch("impressum.time.sleep")
+    @patch("impressum.requests.post")
+    def test_deepseek_retries_on_rate_limit(self, mock_post, _mock_sleep):
+        rate_resp = MagicMock(status_code=429, text="rate limited")
+        good_resp = MagicMock(status_code=200)
+        good_resp.json.return_value = {
+            "choices": [{"message": {"content": json.dumps({"company_name": "ACME GmbH"})}}]
+        }
+        mock_post.side_effect = [rate_resp, good_resp]
+
+        out = impressum.extract_impressum_with_deepseek("Impressum", api_key="test-key")
+        self.assertEqual(out["company_name"], "ACME GmbH")
+        self.assertEqual(mock_post.call_count, 2)
+
+    def test_optimize_ignores_iban_and_disclaimer_verantwortlich(self):
+        head_noise = "\n".join(f"Kategorie {i} Navigation Menu" for i in range(180))
+        legal = (
+            "Impressum\n"
+            "Anbieter\n"
+            "Test GbR\n"
+            "Hauptstr. 5 | 70173 Stuttgart\n"
+            "Kontakt: info@test-gbr.de\n"
+            "USt-IDNr.: DE123456789\n"
+            "IBAN: DE03 6105 0000 0049 0838 82\n"
+        )
+        disclaimer = (
+            "DISCLAIMER\n"
+            + ("Haftung für Inhalte und Links. Wir sind als Anbieter für fremde Inhalte nicht verantwortlich.\n" * 60)
+        )
+        full = f"{head_noise}\n{legal}\n{disclaimer}"
+        self.assertGreater(len(full), 8000)
+
+        out, _ = impressum.optimize_impressum_text(full, max_chars=8000)
+        self.assertIn("Test GbR", out)
+        self.assertIn("DE123456789", out)
+        self.assertLess(len(out), 1500)
+
+    def test_classify_handles_all_nulls_and_list_values(self):
+        st_null, _ = impressum.classify_extraction_result(
+            {"company_name": None, "postal_address": {"street": None, "city": None}, "email": ""}
+        )
+        self.assertEqual(st_null, impressum.CompanyStatus.PARSING_FAILED)
+
+        st_inc, fields = impressum.classify_extraction_result(
+            {"company_name": "Test GbR", "responsible_person": ["Alice", "Bob"]}
+        )
+        self.assertEqual(st_inc, impressum.CompanyStatus.ADDRESS_INCOMPLETE)
+        self.assertEqual(fields["responsible_person"], "Alice, Bob")
 
 
 if __name__ == "__main__":

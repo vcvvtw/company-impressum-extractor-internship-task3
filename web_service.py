@@ -9,6 +9,8 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from impressum import COMPANIES_TABLE_SQL
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ALLOWED_EXTENSIONS = {".webm", ".mp4"}
 
@@ -83,33 +85,7 @@ def _ensure_schema(conn) -> None:
                 );
                 """
             )
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS companies (
-                    id SERIAL PRIMARY KEY,
-                    company_name TEXT NOT NULL UNIQUE,
-                    language TEXT,
-                    country TEXT,
-                    postcode TEXT,
-                    city TEXT,
-                    street TEXT,
-                    house_no TEXT,
-                    web TEXT,
-                    status INTEGER,
-                    impressum_url TEXT,
-                    legal_name TEXT,
-                    postal_address TEXT,
-                    handelsregister TEXT,
-                    vat_number TEXT,
-                    phone TEXT,
-                    email TEXT,
-                    responsible_person TEXT,
-                    raw_json JSONB,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                """
-            )
+            cur.execute(COMPANIES_TABLE_SQL)
         conn.commit()
         _schema_initialized = True
 
@@ -306,9 +282,13 @@ def upload_companies():
     except UnicodeDecodeError:
         return jsonify({"error": "CSV must be UTF-8 encoded"}), 400
 
-    reader = csv.DictReader(io.StringIO(text), delimiter=";", quotechar='"')
+    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=";", quotechar='"')
     if not reader.fieldnames:
         return jsonify({"error": "CSV file is empty or missing header row"}), 400
+
+    normalized_headers = {h.strip() for h in reader.fieldnames if h}
+    if "Company Name" not in normalized_headers:
+        return jsonify({"error": "CSV must contain 'Company Name' header delimited by ';'"}), 400
 
     rows_to_upsert = []
     for row in reader:
@@ -378,31 +358,40 @@ def upload_companies():
     ), 200
 
 
+_COMPANY_SELECT_SQL = """
+    SELECT
+        id, company_name, language, country, postcode, city, street, house_no,
+        web, status, impressum_url, legal_name, postal_address,
+        handelsregister, vat_number, phone, email, responsible_person, raw_json,
+        to_char(created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+        to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS') AS updated_at
+    FROM companies
+"""
+
+
 @app.get("/companies")
 def list_companies():
     status_param = request.args.get("status")
     status_filter = None
+    filter_null = False
     if status_param is not None and status_param.strip() != "":
-        try:
-            status_filter = int(status_param.strip())
-        except ValueError:
-            return jsonify({"error": "Invalid 'status' query parameter"}), 400
+        raw_status = status_param.strip()
+        if raw_status.lower() == "null":
+            filter_null = True
+        else:
+            try:
+                status_filter = int(raw_status)
+            except ValueError:
+                return jsonify({"error": "Invalid 'status' query parameter"}), 400
 
     conn = get_db()
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        base_select = """
-            SELECT
-                id, company_name, language, country, postcode, city, street, house_no,
-                web, status, impressum_url, legal_name, postal_address,
-                handelsregister, vat_number, phone, email, responsible_person, raw_json,
-                to_char(created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at,
-                to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS') AS updated_at
-            FROM companies
-        """
-        if status_filter is not None:
-            cur.execute(base_select + " WHERE status = %s ORDER BY id ASC;", (status_filter,))
+        if filter_null:
+            cur.execute(_COMPANY_SELECT_SQL + " WHERE status IS NULL ORDER BY id ASC;")
+        elif status_filter is not None:
+            cur.execute(_COMPANY_SELECT_SQL + " WHERE status = %s ORDER BY id ASC;", (status_filter,))
         else:
-            cur.execute(base_select + " ORDER BY id ASC;")
+            cur.execute(_COMPANY_SELECT_SQL + " ORDER BY id ASC;")
         rows = cur.fetchall()
 
     return jsonify([dict(row) for row in rows]), 200
@@ -412,19 +401,7 @@ def list_companies():
 def get_company(company_name: str):
     conn = get_db()
     with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute(
-            """
-            SELECT
-                id, company_name, language, country, postcode, city, street, house_no,
-                web, status, impressum_url, legal_name, postal_address,
-                handelsregister, vat_number, phone, email, responsible_person, raw_json,
-                to_char(created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at,
-                to_char(updated_at, 'YYYY-MM-DD HH24:MI:SS') AS updated_at
-            FROM companies
-            WHERE company_name = %s;
-            """,
-            (company_name,),
-        )
+        cur.execute(_COMPANY_SELECT_SQL + " WHERE company_name = %s;", (company_name,))
         row = cur.fetchone()
 
     if row is None:

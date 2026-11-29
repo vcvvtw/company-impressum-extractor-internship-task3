@@ -34,7 +34,7 @@ Existing video endpoints (`POST /upload`, `GET /get_video_url`, `GET /media/<fil
 |---|---|---|
 | `GET` | `/upload_companies` | Minimal HTML form to upload a `;`-delimited CSV |
 | `POST` | `/upload_companies` | Import/upsert CSV rows by `company_name` without overwriting enrichment fields |
-| `GET` | `/companies` | List all companies (optional `?status=N` filter) |
+| `GET` | `/companies` | List all companies (optional `?status=N` or `?status=null` filter) |
 | `GET` | `/companies/<company_name>` | Read a single company record (JSON) |
 
 ## Enrichment CLI
@@ -47,14 +47,20 @@ Status codes:
 - `NULL` — imported, pending enrichment
 - `0` (`OK`) — Impressum parsed and postal address (`postcode`, `city`, `street`, `house_no`) complete
 - `1` (`NO_IMPRESSUM_LINK_FOUND`) — no Impressum/Imprint link on homepage
-- `2` (`PARSING_FAILED`) — DeepSeek returned no usable fields
+- `2` (`PARSING_FAILED`) — DeepSeek returned no usable fields (or unparseable/empty output after retries)
 - `3` (`ADDRESS_INCOMPLETE`) — fields parsed, but address parts incomplete
 - `4` (`ERROR`) — HTTP/network or DeepSeek API failure
 - `5` (`NO_WEBSITE`) — empty `web` column
 
 ## Token Optimization (`impressum.py`)
 
-Pages under `MAX_TEXT_CHARS = 8000` are sent unchanged after removing `<script>`, `<style>`, `<nav>`, `<header>`, `<footer>`, `<form>`, `<svg>`, and `<noscript>`. Larger pages strip boilerplate lines (cookie banners, copyright/policy links), anchor the head on legal headings (`Impressum`, `Angaben gemäß § 5 TMG/DDG`, `Anbieter`), anchor the tail on the last legal marker (`+49`, `DE\d{9}`, email, `HRB`/`HRA`, `Geschäftsführer`/`Verantwortlich`) + 400 chars, and fall back to legal-keyword context windows if needed.
+Pages with visible text at or below `MAX_TEXT_CHARS = 8000` (≈ 2,000 tokens at `len(text) // 4`) are sent unchanged after removing `<head>`, `<script>`, `<style>`, `<nav>`, `<header>`, `<footer>`, `<form>`, `<svg>`, and `<noscript>`.
+
+When text exceeds the threshold:
+1. Strip boilerplate lines (cookie banners, copyright notices, navigation toggles, language selectors).
+2. Locate the head anchor (`Impressum`, `Imprint`, `Angaben gemäß § 5 TMG/DDG`, `Anbieter`, `Diensteanbieter`) immediately preceding the densest cluster of legal signals (ignoring mega-menu links).
+3. Locate the tail anchor from strong legal patterns (`+49`/`0049` phone, `DE\d{9}` VAT ID, email, `HRB`/`HRA`/`Amtsgericht`, statutory responsibility headers such as `Inhaltlich verantwortlich`, `Geschäftsführer`, `Gesellschafter`, `Vertreten durch`), avoiding disclaimer prose (`nicht verantwortlich`) and IBAN false positives, then cut `400` chars after the contiguous legal cluster and snap to line boundaries.
+4. Verify the cut still retains the head anchor and at least one strong signal (falling back to keyword-context windows if needed), and log before/after character and token estimates.
 
 ## Tests
 

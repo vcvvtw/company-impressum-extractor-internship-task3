@@ -2,7 +2,7 @@ import argparse
 import json
 import logging
 import os
-import sys
+import re
 import time
 from typing import Optional
 
@@ -11,6 +11,7 @@ from psycopg2.extras import RealDictCursor
 import requests
 
 from impressum import (
+    COMPANIES_TABLE_SQL,
     CompanyStatus,
     DEFAULT_HEADERS,
     DeepSeekAPIError,
@@ -29,6 +30,11 @@ logging.basicConfig(
 )
 log = logging.getLogger("enrich_companies")
 
+_META_CHARSET_RE = re.compile(
+    rb"""<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)""",
+    re.IGNORECASE,
+)
+
 
 def get_db_config() -> dict:
     return {
@@ -41,8 +47,26 @@ def get_db_config() -> dict:
     }
 
 
+def ensure_companies_table(conn) -> None:
+    """Create the companies table idempotently if CLI runs before the web service."""
+    with conn.cursor() as cur:
+        cur.execute(COMPANIES_TABLE_SQL)
+    conn.commit()
+
+
+def _detect_response_encoding(resp: requests.Response) -> str:
+    content_type = resp.headers.get("Content-Type", "")
+    if "charset=" in content_type.lower() and resp.encoding:
+        return resp.encoding
+    head_bytes = resp.content[:4096]
+    m = _META_CHARSET_RE.search(head_bytes)
+    if m:
+        return m.group(1).decode("ascii", errors="ignore")
+    return resp.apparent_encoding or "utf-8"
+
+
 def _fetch_html_playwright(url: str) -> Optional[tuple]:
-    """Optional Playwright fallback for JS-rendered or bot-protected pages."""
+    """Optional Playwright fallback for JavaScript-rendered pages."""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -70,13 +94,8 @@ def _fetch_html_playwright(url: str) -> Optional[tuple]:
 
 def _fetch_html(url: str, timeout: int = 20) -> tuple:
     resp = requests.get(url, headers=DEFAULT_HEADERS, timeout=timeout, allow_redirects=True)
-    if resp.status_code in (403, 406, 429):
-        pw_res = _fetch_html_playwright(url)
-        if pw_res is not None:
-            return pw_res
     resp.raise_for_status()
-    if not resp.encoding:
-        resp.encoding = resp.apparent_encoding or "utf-8"
+    resp.encoding = _detect_response_encoding(resp)
     return resp.text, resp.url
 
 
@@ -89,18 +108,28 @@ def _fetch_impressum_url_playwright(home_url: str) -> Optional[str]:
     return find_impressum_url(html, final_url)
 
 
-def _update_company_status(conn, company_id: int, status: CompanyStatus) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE companies
-            SET status = %s,
-                updated_at = NOW()
-            WHERE id = %s;
-            """,
-            (int(status), company_id),
-        )
-    conn.commit()
+def _update_company_status(
+    conn,
+    company_id: int,
+    status: CompanyStatus,
+    impressum_url: Optional[str] = None,
+) -> None:
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE companies
+                SET status = %s,
+                    impressum_url = COALESCE(%s, impressum_url),
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (int(status), impressum_url, company_id),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def _update_company_result(
@@ -110,38 +139,42 @@ def _update_company_result(
     impressum_url: str,
     fields: dict,
 ) -> None:
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE companies
-            SET status = %s,
-                impressum_url = %s,
-                legal_name = %s,
-                postal_address = %s,
-                handelsregister = %s,
-                vat_number = %s,
-                phone = %s,
-                email = %s,
-                responsible_person = %s,
-                raw_json = %s::jsonb,
-                updated_at = NOW()
-            WHERE id = %s;
-            """,
-            (
-                int(status),
-                impressum_url,
-                fields.get("legal_name"),
-                fields.get("postal_address"),
-                fields.get("handelsregister"),
-                fields.get("vat_number"),
-                fields.get("phone"),
-                fields.get("email"),
-                fields.get("responsible_person"),
-                json.dumps(fields.get("raw_json") or {}, ensure_ascii=False),
-                company_id,
-            ),
-        )
-    conn.commit()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE companies
+                SET status = %s,
+                    impressum_url = %s,
+                    legal_name = %s,
+                    postal_address = %s,
+                    handelsregister = %s,
+                    vat_number = %s,
+                    phone = %s,
+                    email = %s,
+                    responsible_person = %s,
+                    raw_json = %s::jsonb,
+                    updated_at = NOW()
+                WHERE id = %s;
+                """,
+                (
+                    int(status),
+                    impressum_url,
+                    fields.get("legal_name"),
+                    fields.get("postal_address"),
+                    fields.get("handelsregister"),
+                    fields.get("vat_number"),
+                    fields.get("phone"),
+                    fields.get("email"),
+                    fields.get("responsible_person"),
+                    json.dumps(fields.get("raw_json") or {}, ensure_ascii=False),
+                    company_id,
+                ),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def enrich_company(conn, row: dict) -> CompanyStatus:
@@ -158,7 +191,14 @@ def enrich_company(conn, row: dict) -> CompanyStatus:
     try:
         home_html, resolved_home_url = _fetch_html(home_url)
     except requests.RequestException as exc:
-        log.error("[%s] Failed fetching home page %s: %s -> %s (%d)", company_name, home_url, exc, CompanyStatus.ERROR.name, CompanyStatus.ERROR)
+        log.error(
+            "[%s] Failed fetching home page %s: %s -> %s (%d)",
+            company_name,
+            home_url,
+            exc,
+            CompanyStatus.ERROR.name,
+            CompanyStatus.ERROR,
+        )
         _update_company_status(conn, company_id, CompanyStatus.ERROR)
         return CompanyStatus.ERROR
 
@@ -190,10 +230,19 @@ def enrich_company(conn, row: dict) -> CompanyStatus:
             CompanyStatus.ERROR.name,
             CompanyStatus.ERROR,
         )
-        _update_company_status(conn, company_id, CompanyStatus.ERROR)
+        _update_company_status(conn, company_id, CompanyStatus.ERROR, impressum_url=impressum_url)
         return CompanyStatus.ERROR
 
     visible_text = extract_visible_text(imp_html)
+    if len(visible_text) < 80:
+        pw_res = _fetch_html_playwright(final_impressum_url)
+        if pw_res is not None:
+            pw_html, pw_url = pw_res
+            pw_text = extract_visible_text(pw_html)
+            if len(pw_text) > len(visible_text):
+                visible_text = pw_text
+                final_impressum_url = pw_url
+
     optimized_text, stats = optimize_impressum_text(visible_text)
     log.info(
         "[%s] Token optimization (%s): chars %d -> %d, est. tokens %d -> %d",
@@ -209,7 +258,7 @@ def enrich_company(conn, row: dict) -> CompanyStatus:
         parsed_json = extract_impressum_with_deepseek(optimized_text)
     except DeepSeekAPIError as exc:
         log.error("[%s] DeepSeek error: %s -> %s (%d)", company_name, exc, CompanyStatus.ERROR.name, CompanyStatus.ERROR)
-        _update_company_status(conn, company_id, CompanyStatus.ERROR)
+        _update_company_status(conn, company_id, CompanyStatus.ERROR, impressum_url=final_impressum_url)
         return CompanyStatus.ERROR
 
     status, fields = classify_extraction_result(parsed_json, fallback_company_name=company_name)
@@ -219,12 +268,18 @@ def enrich_company(conn, row: dict) -> CompanyStatus:
 
 
 def select_companies(conn, company: Optional[str], limit: Optional[int], status: Optional[int]) -> list:
+    if limit is not None and limit <= 0:
+        return []
+
     clauses = []
     params = []
 
     if company:
         clauses.append("company_name = %s")
         params.append(company)
+        if status is not None:
+            clauses.append("status = %s")
+            params.append(status)
     elif status is not None:
         clauses.append("status = %s")
         params.append(status)
@@ -236,7 +291,7 @@ def select_companies(conn, company: Optional[str], limit: Optional[int], status:
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
     sql += " ORDER BY id ASC"
-    if limit is not None and limit > 0:
+    if limit is not None:
         sql += " LIMIT %s"
         params.append(limit)
     sql += ";"
@@ -257,15 +312,17 @@ def main():
 
     conn = psycopg2.connect(**get_db_config())
     try:
+        ensure_companies_table(conn)
         rows = select_companies(conn, company=args.company, limit=args.limit, status=args.status)
         if not rows:
             log.info("No matching companies to process.")
             return
 
         log.info("Processing %d company record(s)...", len(rows))
-        for row in rows:
+        for idx, row in enumerate(rows):
             enrich_company(conn, dict(row))
-            time.sleep(0.5)
+            if idx + 1 < len(rows):
+                time.sleep(0.5)
     finally:
         conn.close()
 

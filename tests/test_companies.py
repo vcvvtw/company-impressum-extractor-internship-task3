@@ -58,6 +58,16 @@ class TestCompaniesWebAndEnrich(unittest.TestCase):
         self.assertNotIn("status = EXCLUDED", sql_executed)
         self.assertNotIn("legal_name = EXCLUDED", sql_executed)
 
+    def test_upload_companies_rejects_wrong_delimiter(self):
+        bad_csv = b"URL,Company Name,Web\nhttps://x,ACME,acme.de\n"
+        res = self.client.post(
+            "/upload_companies",
+            data={"file": (BytesIO(bad_csv), "companies.csv")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("Company Name", res.get_json()["error"])
+
     def test_list_companies_with_status_filter(self):
         mock_conn = MagicMock()
         mock_cur = MagicMock()
@@ -69,6 +79,20 @@ class TestCompaniesWebAndEnrich(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(res.get_json()), 1)
         self.assertIn("WHERE status = %s", mock_cur.execute.call_args[0][0])
+
+    def test_list_companies_with_null_and_invalid_status(self):
+        mock_conn = MagicMock()
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = []
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+
+        with patch("web_service.get_db", return_value=mock_conn):
+            res = self.client.get("/companies?status=null")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("WHERE status IS NULL", mock_cur.execute.call_args[0][0])
+
+        res_bad = self.client.get("/companies?status=abc")
+        self.assertEqual(res_bad.status_code, 400)
 
     def test_get_company_not_found(self):
         mock_conn = MagicMock()
@@ -94,6 +118,40 @@ class TestCompaniesWebAndEnrich(unittest.TestCase):
         row = {"id": 2, "company_name": "NoLink GmbH", "web": "example.de"}
         status = enrich_companies.enrich_company(mock_conn, row)
         self.assertEqual(status, impressum.CompanyStatus.NO_IMPRESSUM_LINK_FOUND)
+
+    @patch("enrich_companies.time.sleep")
+    @patch("enrich_companies._update_company_status")
+    @patch(
+        "enrich_companies._fetch_html",
+        side_effect=[
+            ("<html><body><a href='/impressum'>Impressum</a></body></html>", "https://example.de"),
+            enrich_companies.requests.HTTPError("403 Forbidden"),
+        ],
+    )
+    def test_enrich_company_http_error_keeps_discovered_impressum_url(self, _mock_fetch, mock_update, _mock_sleep):
+        mock_conn = MagicMock()
+        row = {"id": 3, "company_name": "Blocked GmbH", "web": "example.de"}
+        status = enrich_companies.enrich_company(mock_conn, row)
+        self.assertEqual(status, impressum.CompanyStatus.ERROR)
+        mock_update.assert_called_once_with(
+            mock_conn,
+            3,
+            impressum.CompanyStatus.ERROR,
+            impressum_url="https://example.de/impressum",
+        )
+
+    def test_select_companies_limit_zero_and_combined_filters(self):
+        mock_conn = MagicMock()
+        self.assertEqual(enrich_companies.select_companies(mock_conn, company=None, limit=0, status=None), [])
+
+        mock_cur = MagicMock()
+        mock_cur.fetchall.return_value = []
+        mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+        enrich_companies.select_companies(mock_conn, company="ACME GmbH", limit=5, status=3)
+        sql, params = mock_cur.execute.call_args[0]
+        self.assertIn("company_name = %s AND status = %s", sql)
+        self.assertIn("LIMIT %s", sql)
+        self.assertEqual(params, ("ACME GmbH", 3, 5))
 
 
 if __name__ == "__main__":
